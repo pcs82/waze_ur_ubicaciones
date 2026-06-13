@@ -1,8 +1,13 @@
+import datetime
 import streamlit as st
 import pandas as pd
 import pydeck as pdk
 import os
 import glob
+
+MAPBOX_TOKEN = os.getenv("MAPBOX_API_KEY") or os.getenv("DECKGL_MAPBOX_KEY")
+if MAPBOX_TOKEN:
+    pdk.settings.mapbox_api_key = MAPBOX_TOKEN
 
 st.set_page_config(page_title="Waze Location Viewer", layout="wide")
 st.title("🗺️ Waze Location Viewer")
@@ -23,29 +28,55 @@ def load_ur(filename):
 @st.cache_data
 def load_pur(filename):
     df = pd.read_csv(os.path.join(CSV_DIR, filename))
-    df["lat"] = df["latitude"].astype(float)
-    df["lon"] = df["longitude"].astype(float)
-    df["Added on"] = pd.to_datetime(df["Added on"], errors="coerce")
+    if "latitude" not in df.columns or "longitude" not in df.columns:
+        return pd.DataFrame()
+    df["lat"] = pd.to_numeric(df["latitude"], errors="coerce")
+    df["lon"] = pd.to_numeric(df["longitude"], errors="coerce")
+    df["Added on"] = pd.to_datetime(df["Added on"], errors="coerce") if "Added on" in df.columns else pd.NaT
     return df
 
+
+def get_csv_files(directory):
+    if not os.path.isdir(directory):
+        return []
+    return sorted([os.path.basename(path) for path in glob.glob(os.path.join(directory, "*.csv"))])
+
+
 # --- Listar archivos disponibles ---
-all_files = sorted(os.listdir(CSV_DIR))
-ur_files = [f for f in all_files if "ur" in f.lower() and "pur" not in f.lower() and f.endswith(".csv")]
-pur_files = [f for f in all_files if "pur" in f.lower() and f.endswith(".csv")]
+all_files = get_csv_files(CSV_DIR)
+ur_files = [f for f in all_files if "ur" in f.lower() and "pur" not in f.lower() and f.lower().endswith(".csv")]
+pur_files = [f for f in all_files if "pur" in f.lower() and f.lower().endswith(".csv")]
+
+if not all_files:
+    st.error(f"No se encontraron archivos CSV en '{CSV_DIR}'. Añade archivos .csv en esa carpeta y recarga.")
+    st.stop()
+
+if not ur_files:
+    st.warning("No se encontraron archivos UR en el directorio CSV.")
+if not pur_files:
+    st.warning("No se encontraron archivos PUR en el directorio CSV.")
 
 # --- Sidebar ---
 st.sidebar.markdown("## ⚙️ Configuración")
 
 # Selector de archivo
 st.sidebar.markdown("### 📂 Archivos")
-selected_ur = st.sidebar.selectbox("CSV de URs", ur_files, index=ur_files.index("ur.csv") if "ur.csv" in ur_files else 0)
-selected_pur = st.sidebar.selectbox("CSV de PURs", pur_files, index=pur_files.index("pur.csv") if "pur.csv" in pur_files else 0)
+selected_ur = st.sidebar.selectbox("CSV de URs", ur_files, index=ur_files.index("ur.csv") if "ur.csv" in ur_files else 0) if ur_files else None
+selected_pur = st.sidebar.selectbox("CSV de PURs", pur_files, index=pur_files.index("pur.csv") if "pur.csv" in pur_files else 0) if pur_files else None
 
 # Comparar dos fechas
 st.sidebar.markdown("### 🔀 Comparar")
 compare_mode = st.sidebar.checkbox("Comparar con otro archivo UR")
+selected_ur2 = None
 if compare_mode:
-    selected_ur2 = st.sidebar.selectbox("Segundo CSV de URs", ur_files, index=0, key="ur2")
+    if selected_ur and len(ur_files) > 1:
+        second_choices = [f for f in ur_files if f != selected_ur]
+        if second_choices:
+            selected_ur2 = st.sidebar.selectbox("Segundo CSV de URs", second_choices, index=0, key="ur2")
+        else:
+            st.sidebar.warning("No hay otro archivo UR disponible para comparar.")
+    else:
+        st.sidebar.warning("Se necesita al menos dos archivos UR para comparar.")
 
 # Tipo de visualización
 st.sidebar.markdown("### 🎨 Visualización")
@@ -64,23 +95,44 @@ show_ur = st.sidebar.checkbox("URs", True)
 show_pur = st.sidebar.checkbox("PURs", True)
 
 # --- Cargar datos ---
-df_ur = load_ur(selected_ur)
-df_pur = load_pur(selected_pur)
+df_ur = load_ur(selected_ur) if selected_ur else pd.DataFrame()
+df_pur = load_pur(selected_pur) if selected_pur else pd.DataFrame()
+if selected_ur and df_ur.empty:
+    st.warning(f"No se pudo cargar UR desde '{selected_ur}'. Revisa el formato del CSV.")
+if selected_pur and df_pur.empty:
+    st.warning(f"No se pudo cargar PUR desde '{selected_pur}'. Revisa el formato del CSV.")
 
 # --- Filtros por fecha ---
 st.sidebar.markdown("### 📅 Filtro de fecha")
+st.sidebar.markdown("Selecciona el rango de fechas. Por defecto se muestran los últimos 14 días disponibles.")
 if df_ur["Open on"].notna().any():
     min_date = df_ur["Open on"].min().date()
     max_date = df_ur["Open on"].max().date()
-    date_range = st.sidebar.date_input("Rango fechas URs", value=(min_date, max_date), min_value=min_date, max_value=max_date)
-    if len(date_range) == 2:
+    default_start = max(min_date, max_date - datetime.timedelta(days=14))
+    date_range = st.sidebar.slider(
+        "Rango fechas URs (últimos 14 días predeterminados)",
+        min_value=min_date,
+        max_value=max_date,
+        value=(default_start, max_date),
+        format="DD/MM/YYYY",
+        key="ur_date_range",
+    )
+    if isinstance(date_range, tuple) and len(date_range) == 2:
         df_ur = df_ur[(df_ur["Open on"].dt.date >= date_range[0]) & (df_ur["Open on"].dt.date <= date_range[1])]
 
 if df_pur["Added on"].notna().any():
     min_date_p = df_pur["Added on"].min().date()
     max_date_p = df_pur["Added on"].max().date()
-    date_range_p = st.sidebar.date_input("Rango fechas PURs", value=(min_date_p, max_date_p), min_value=min_date_p, max_value=max_date_p, key="pur_date")
-    if len(date_range_p) == 2:
+    default_start_p = max(min_date_p, max_date_p - datetime.timedelta(days=14))
+    date_range_p = st.sidebar.slider(
+        "Rango fechas PURs (últimos 14 días predeterminados)",
+        min_value=min_date_p,
+        max_value=max_date_p,
+        value=(default_start_p, max_date_p),
+        format="DD/MM/YYYY",
+        key="pur_date",
+    )
+    if isinstance(date_range_p, tuple) and len(date_range_p) == 2:
         df_pur = df_pur[(df_pur["Added on"].dt.date >= date_range_p[0]) & (df_pur["Added on"].dt.date <= date_range_p[1])]
 
 # --- Construir capas ---
@@ -115,30 +167,67 @@ def make_layer(data, layer_type, color=[200, 30, 0, 160]):
         )
 
 layers = []
-if show_ur:
-    layers.append(make_layer(df_ur[["lat", "lon"]], layer_type, [200, 30, 0, 160]))
-if show_pur:
-    layers.append(make_layer(df_pur[["lat", "lon"]], layer_type, [0, 100, 200, 160]))
-if compare_mode:
+map_points = pd.DataFrame(columns=["lat", "lon"])
+
+if show_ur and not df_ur.empty:
+    ur_points = df_ur[["lat", "lon"]].dropna()
+    if not ur_points.empty:
+        layers.append(make_layer(ur_points, layer_type, [200, 30, 0, 160]))
+        map_points = pd.concat([map_points, ur_points], ignore_index=True)
+
+if show_pur and not df_pur.empty:
+    pur_points = df_pur[["lat", "lon"]].dropna()
+    if not pur_points.empty:
+        layers.append(make_layer(pur_points, layer_type, [0, 100, 200, 160]))
+        map_points = pd.concat([map_points, pur_points], ignore_index=True)
+
+if compare_mode and selected_ur2:
     df_ur2 = load_ur(selected_ur2)
-    layers.append(make_layer(df_ur2[["lat", "lon"]], layer_type, [0, 200, 50, 160]))
+    if not df_ur2.empty:
+        ur2_points = df_ur2[["lat", "lon"]].dropna()
+        if not ur2_points.empty:
+            layers.append(make_layer(ur2_points, layer_type, [0, 200, 50, 160]))
+            map_points = pd.concat([map_points, ur2_points], ignore_index=True)
 
 # --- Renderizar mapa ---
-if layers:
-    st.pydeck_chart(
-        pdk.Deck(
-            map_style="mapbox://styles/mapbox/dark-v10",
-            initial_view_state=pdk.ViewState(
-                latitude=37.76,
-                longitude=-4,
-                zoom=zoom,
-                pitch=pitch,
-            ),
-            layers=layers,
-        )
+if layers and not map_points.empty:
+    center_lat = float(map_points["lat"].mean())
+    center_lon = float(map_points["lon"].mean())
+    initial_view = pdk.ViewState(
+        latitude=center_lat,
+        longitude=center_lon,
+        zoom=zoom,
+        pitch=pitch,
     )
+    if MAPBOX_TOKEN:
+        map_style = "mapbox://styles/mapbox/dark-v10"
+        st.pydeck_chart(
+            pdk.Deck(
+                map_style=map_style,
+                initial_view_state=initial_view,
+                layers=layers,
+            )
+        )
+    else:
+        st.info("Usando capa gratuita de OpenStreetMap como fondo.")
+        tile_layer = pdk.Layer(
+            "TileLayer",
+            data="https://c.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            min_zoom=0,
+            max_zoom=19,
+            tile_size=256,
+            opacity=1,
+            pickable=False,
+        )
+        st.pydeck_chart(
+            pdk.Deck(
+                map_style=None,
+                initial_view_state=initial_view,
+                layers=[tile_layer] + layers,
+            )
+        )
 else:
-    st.error("Elige al menos una capa")
+    st.error("Elige al menos una capa con datos válidos")
 
 # --- Estadísticas ---
 st.markdown("---")
@@ -147,21 +236,27 @@ col1, col2 = st.columns(2)
 
 with col1:
     st.markdown(f"**URs cargadas:** {len(df_ur)}")
-    if "Type" in df_ur.columns:
-        st.markdown("**Por tipo:**")
-        st.dataframe(df_ur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
-    if "State" in df_ur.columns:
-        st.markdown("**Por comunidad:**")
-        st.dataframe(df_ur["State"].value_counts().head(10).reset_index().rename(columns={"index": "Estado", "State": "Estado", "count": "Cantidad"}), hide_index=True)
+    if not df_ur.empty:
+        if "Type" in df_ur.columns:
+            st.markdown("**Por tipo:**")
+            st.dataframe(df_ur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
+        if "State" in df_ur.columns:
+            st.markdown("**Por comunidad:**")
+            st.dataframe(df_ur["State"].value_counts().head(10).reset_index().rename(columns={"index": "Estado", "State": "Estado", "count": "Cantidad"}), hide_index=True)
+    else:
+        st.info("No hay datos UR válidos para mostrar estadísticas.")
 
 with col2:
     st.markdown(f"**PURs cargadas:** {len(df_pur)}")
-    if "Type" in df_pur.columns:
-        st.markdown("**Por tipo:**")
-        st.dataframe(df_pur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
-    if "City" in df_pur.columns:
-        st.markdown("**Por ciudad (top 10):**")
-        st.dataframe(df_pur["City"].value_counts().head(10).reset_index().rename(columns={"index": "Ciudad", "City": "Ciudad", "count": "Cantidad"}), hide_index=True)
+    if not df_pur.empty:
+        if "Type" in df_pur.columns:
+            st.markdown("**Por tipo:**")
+            st.dataframe(df_pur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
+        if "City" in df_pur.columns:
+            st.markdown("**Por ciudad (top 10):**")
+            st.dataframe(df_pur["City"].value_counts().head(10).reset_index().rename(columns={"index": "Ciudad", "City": "Ciudad", "count": "Cantidad"}), hide_index=True)
+    else:
+        st.info("No hay datos PUR válidos para mostrar estadísticas.")
 
 # --- Exportar CSV filtrado ---
 st.markdown("---")
