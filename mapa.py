@@ -17,17 +17,33 @@ CSV_DIR = "entradacsv"
 # --- Funciones de carga ---
 @st.cache_data
 def load_ur(filename):
-    df = pd.read_csv(os.path.join(CSV_DIR, filename))
-    # Parsear coordenadas "lat lon" en columnas separadas
-    coords = df["coordinates"].str.strip().str.split(r"\s+", expand=True)
-    df["lat"] = coords[0].astype(float)
-    df["lon"] = coords[1].astype(float)
-    df["Open on"] = pd.to_datetime(df["Open on"], errors="coerce")
+    df = pd.read_csv(os.path.join(CSV_DIR, filename), on_bad_lines='skip')
+
+    # Auto-detectar formato por columnas presentes
+    if "coordinates" in df.columns:
+        # --- Formato antiguo: columna "coordinates" con "lat lon" ---
+        coords = df["coordinates"].str.strip().str.split(r"\s+", expand=True)
+        df["lat"] = pd.to_numeric(coords[0], errors="coerce")
+        df["lon"] = pd.to_numeric(coords[1], errors="coerce")
+        df["date"] = pd.to_datetime(df["Open on"], errors="coerce")
+        # Normalizar nombre de tipo
+        if "Type" in df.columns:
+            df["type"] = df["Type"]
+    elif "url" in df.columns:
+        # --- Formato nuevo: coordenadas en la URL (lon=X&lat=Y) ---
+        df["lat"] = df["url"].str.extract(r"lat=([-\d.]+)").astype(float)
+        df["lon"] = df["url"].str.extract(r"lon=([-\d.]+)").astype(float)
+        df["date"] = pd.to_datetime(df["date opened"], errors="coerce")
+        # "type" ya existe en el CSV nuevo
+    else:
+        # Formato desconocido — devolver vacío
+        return pd.DataFrame()
+
     return df
 
 @st.cache_data
 def load_pur(filename):
-    df = pd.read_csv(os.path.join(CSV_DIR, filename))
+    df = pd.read_csv(os.path.join(CSV_DIR, filename), on_bad_lines='skip')
     if "latitude" not in df.columns or "longitude" not in df.columns:
         return pd.DataFrame()
     df["lat"] = pd.to_numeric(df["latitude"], errors="coerce")
@@ -39,7 +55,7 @@ def load_pur(filename):
 def get_csv_files(directory):
     if not os.path.isdir(directory):
         return []
-    return sorted([os.path.basename(path) for path in glob.glob(os.path.join(directory, "*.csv"))])
+    return sorted([os.path.basename(path) for path in glob.glob(os.path.join(directory, "*.csv"))], reverse=True)
 
 
 # --- Listar archivos disponibles ---
@@ -92,7 +108,7 @@ pitch = st.sidebar.slider("Pitch", 0, 80, 50)
 # Capas activas
 st.sidebar.markdown("### 📍 Capas")
 show_ur = st.sidebar.checkbox("URs", True)
-show_pur = st.sidebar.checkbox("PURs", True)
+show_pur = st.sidebar.checkbox("PURs", False)
 
 # --- Cargar datos ---
 df_ur = load_ur(selected_ur) if selected_ur else pd.DataFrame()
@@ -105,9 +121,9 @@ if selected_pur and df_pur.empty:
 # --- Filtros por fecha ---
 st.sidebar.markdown("### 📅 Filtro de fecha")
 st.sidebar.markdown("Selecciona el rango de fechas. Por defecto se muestran los últimos 14 días disponibles.")
-if df_ur["Open on"].notna().any():
-    min_date = df_ur["Open on"].min().date()
-    max_date = df_ur["Open on"].max().date()
+if "date" in df_ur.columns and df_ur["date"].notna().any():
+    min_date = df_ur["date"].min().date()
+    max_date = df_ur["date"].max().date()
     default_start = max(min_date, max_date - datetime.timedelta(days=14))
     date_range = st.sidebar.slider(
         "Rango fechas URs (últimos 14 días predeterminados)",
@@ -118,7 +134,7 @@ if df_ur["Open on"].notna().any():
         key="ur_date_range",
     )
     if isinstance(date_range, tuple) and len(date_range) == 2:
-        df_ur = df_ur[(df_ur["Open on"].dt.date >= date_range[0]) & (df_ur["Open on"].dt.date <= date_range[1])]
+        df_ur = df_ur[(df_ur["date"].dt.date >= date_range[0]) & (df_ur["date"].dt.date <= date_range[1])]
 
 if df_pur["Added on"].notna().any():
     min_date_p = df_pur["Added on"].min().date()
@@ -167,19 +183,19 @@ def make_layer(data, layer_type, color=[200, 30, 0, 160]):
         )
 
 layers = []
-map_points = pd.DataFrame(columns=["lat", "lon"])
+map_points_list = []
 
 if show_ur and not df_ur.empty:
     ur_points = df_ur[["lat", "lon"]].dropna()
     if not ur_points.empty:
         layers.append(make_layer(ur_points, layer_type, [200, 30, 0, 160]))
-        map_points = pd.concat([map_points, ur_points], ignore_index=True)
+        map_points_list.append(ur_points)
 
 if show_pur and not df_pur.empty:
     pur_points = df_pur[["lat", "lon"]].dropna()
     if not pur_points.empty:
         layers.append(make_layer(pur_points, layer_type, [0, 100, 200, 160]))
-        map_points = pd.concat([map_points, pur_points], ignore_index=True)
+        map_points_list.append(pur_points)
 
 if compare_mode and selected_ur2:
     df_ur2 = load_ur(selected_ur2)
@@ -187,7 +203,9 @@ if compare_mode and selected_ur2:
         ur2_points = df_ur2[["lat", "lon"]].dropna()
         if not ur2_points.empty:
             layers.append(make_layer(ur2_points, layer_type, [0, 200, 50, 160]))
-            map_points = pd.concat([map_points, ur2_points], ignore_index=True)
+            map_points_list.append(ur2_points)
+
+map_points = pd.concat(map_points_list, ignore_index=True) if map_points_list else pd.DataFrame(columns=["lat", "lon"])
 
 # --- Renderizar mapa ---
 if layers and not map_points.empty:
@@ -237,12 +255,12 @@ col1, col2 = st.columns(2)
 with col1:
     st.markdown(f"**URs cargadas:** {len(df_ur)}")
     if not df_ur.empty:
-        if "Type" in df_ur.columns:
+        if "type" in df_ur.columns:
             st.markdown("**Por tipo:**")
-            st.dataframe(df_ur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
+            st.dataframe(df_ur["type"].value_counts().reset_index().rename(columns={"type": "Tipo", "count": "Cantidad"}), hide_index=True)
         if "State" in df_ur.columns:
             st.markdown("**Por comunidad:**")
-            st.dataframe(df_ur["State"].value_counts().head(10).reset_index().rename(columns={"index": "Estado", "State": "Estado", "count": "Cantidad"}), hide_index=True)
+            st.dataframe(df_ur["State"].value_counts().head(10).reset_index().rename(columns={"State": "Estado", "count": "Cantidad"}), hide_index=True)
     else:
         st.info("No hay datos UR válidos para mostrar estadísticas.")
 
@@ -251,10 +269,10 @@ with col2:
     if not df_pur.empty:
         if "Type" in df_pur.columns:
             st.markdown("**Por tipo:**")
-            st.dataframe(df_pur["Type"].value_counts().reset_index().rename(columns={"index": "Tipo", "Type": "Tipo", "count": "Cantidad"}), hide_index=True)
+            st.dataframe(df_pur["Type"].value_counts().reset_index().rename(columns={"Type": "Tipo", "count": "Cantidad"}), hide_index=True)
         if "City" in df_pur.columns:
             st.markdown("**Por ciudad (top 10):**")
-            st.dataframe(df_pur["City"].value_counts().head(10).reset_index().rename(columns={"index": "Ciudad", "City": "Ciudad", "count": "Cantidad"}), hide_index=True)
+            st.dataframe(df_pur["City"].value_counts().head(10).reset_index().rename(columns={"City": "Ciudad", "count": "Cantidad"}), hide_index=True)
     else:
         st.info("No hay datos PUR válidos para mostrar estadísticas.")
 
